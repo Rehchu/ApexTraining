@@ -1637,6 +1637,209 @@ async function seedCoachingContent(env) {
   }
 }
 
+/* ------------------- key bridge for Kai's fitness app -------------------- */
+// Lets the separate fitness app use Apex's existing USDA and push keys without
+// ever holding them. Server-to-server only: the fitness app's Worker sends
+//   Authorization: Bearer <BRIDGE_TOKEN>
+// and gets food data or a push delivery back. The keys never leave Apex.
+// Off (404) until BRIDGE_TOKEN is set as a Pages secret. Routes:
+//   GET  /api/bridge/health                  which keys are available (no values)
+//   GET  /api/bridge/usda/search?q=&pageSize=&dataType=
+//   GET  /api/bridge/usda/food/<fdcId>
+//   GET  /api/bridge/usda/barcode/<8-14 digits>
+//   GET  /api/bridge/push/public-key
+//   POST /api/bridge/push/send   {subscription, payload, ttl?, urgency?}
+
+const BRIDGE_PUSH_HOSTS = [
+  /^fcm\.googleapis\.com$/,
+  /^android\.googleapis\.com$/,
+  /^updates\.push\.services\.mozilla\.com$/,
+  /^(.+\.)?push\.apple\.com$/,
+  /^(.+\.)?notify\.windows\.com$/,
+];
+const USDA_DATA_TYPES = ['Foundation', 'SR Legacy', 'Survey (FNDDS)', 'Branded'];
+
+const bridgeJson = (data, status = 200) => json(data, status, { 'cache-control': 'no-store' });
+
+const concatBytes = (...parts) => {
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let offset = 0;
+  for (const p of parts) { out.set(p, offset); offset += p.length; }
+  return out;
+};
+
+// Constant-time comparison of two secrets (hashing first evens out the lengths).
+async function sameSecret(a, b) {
+  const [ha, hb] = await Promise.all([a, b].map((s) => crypto.subtle.digest('SHA-256', enc.encode(String(s)))));
+  const x = new Uint8Array(ha), y = new Uint8Array(hb);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+async function usdaGet(env, path, params) {
+  const qs = new URLSearchParams(params);
+  qs.set('api_key', env.USDA_API_KEY);
+  const resp = await fetch(`https://api.nal.usda.gov/fdc/v1/${path}?${qs}`);
+  if (!resp.ok) return { error: `USDA answered ${resp.status}`, status: resp.status === 404 ? 404 : 502 };
+  return { data: await resp.json() };
+}
+
+// One shape for both USDA search hits and full food records.
+function slimFood(f) {
+  return {
+    fdcId: f.fdcId,
+    description: f.description,
+    dataType: f.dataType ?? null,
+    brandOwner: f.brandOwner || f.brandName || null,
+    gtinUpc: f.gtinUpc || null,
+    servingSize: f.servingSize ?? null,
+    servingSizeUnit: f.servingSizeUnit ?? null,
+    householdServingFullText: f.householdServingFullText ?? null,
+    nutrients: (f.foodNutrients || [])
+      .map((n) => ({
+        id: n.nutrientId ?? n.nutrient?.id ?? null,
+        name: n.nutrientName ?? n.nutrient?.name ?? null,
+        unit: n.unitName ?? n.nutrient?.unitName ?? null,
+        value: n.value ?? n.amount ?? null,
+      }))
+      .filter((n) => n.id !== null && n.value !== null),
+  };
+}
+
+// HKDF-SHA-256 (extract and expand in one call).
+async function hkdf(salt, ikm, info, length) {
+  const key = await crypto.subtle.importKey('raw', ikm, 'HKDF', false, ['deriveBits']);
+  return new Uint8Array(await crypto.subtle.deriveBits({ name: 'HKDF', hash: 'SHA-256', salt, info }, key, length * 8));
+}
+
+// Web Push payload encryption, RFC 8291 with the aes128gcm content coding (RFC 8188).
+async function encryptPushPayload(payloadBytes, p256dh, authSecret) {
+  const uaPublic = b64urlToBytes(p256dh);
+  const auth = b64urlToBytes(authSecret);
+  const uaKey = await crypto.subtle.importKey('raw', uaPublic, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const asPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+  const asPublic = new Uint8Array(await crypto.subtle.exportKey('raw', asPair.publicKey));
+  const ecdhSecret = new Uint8Array(await crypto.subtle.deriveBits({ name: 'ECDH', public: uaKey }, asPair.privateKey, 256));
+  const ikm = await hkdf(auth, ecdhSecret, concatBytes(enc.encode('WebPush: info\0'), uaPublic, asPublic), 32);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const cek = await hkdf(salt, ikm, enc.encode('Content-Encoding: aes128gcm\0'), 16);
+  const nonce = await hkdf(salt, ikm, enc.encode('Content-Encoding: nonce\0'), 12);
+  const aesKey = await crypto.subtle.importKey('raw', cek, 'AES-GCM', false, ['encrypt']);
+  // One record: the payload plus the 0x02 "last record" delimiter.
+  const sealed = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce }, aesKey, concatBytes(payloadBytes, new Uint8Array([2]))));
+  const header = new Uint8Array(21);
+  header.set(salt, 0);
+  new DataView(header.buffer).setUint32(16, 4096);
+  header[20] = asPublic.length;
+  return concatBytes(header, asPublic, sealed);
+}
+
+// VAPID (RFC 8292): a short-lived ES256 token signed with Apex's existing push keys.
+async function vapidAuthorization(env, endpoint) {
+  const publicKey = b64urlToBytes(env.VAPID_PUBLIC_KEY.trim());
+  const jwk = {
+    kty: 'EC', crv: 'P-256', ext: true,
+    x: b64url(publicKey.slice(1, 33)),
+    y: b64url(publicKey.slice(33, 65)),
+    d: b64url(b64urlToBytes(env.VAPID_PRIVATE_KEY.trim())),
+  };
+  const key = await crypto.subtle.importKey('jwk', jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const part = (obj) => b64url(enc.encode(JSON.stringify(obj)));
+  const subject = String(env.VAPID_SUBJECT || '').trim();
+  const unsigned = `${part({ typ: 'JWT', alg: 'ES256' })}.${part({
+    aud: new URL(endpoint).origin,
+    exp: Math.floor(Date.now() / 1000) + 12 * 3600,
+    sub: /^(mailto:|https:)/.test(subject) ? subject : `mailto:${subject || 'admin@apextraining.dev'}`,
+  })}`;
+  const signature = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, enc.encode(unsigned));
+  return `vapid t=${unsigned}.${b64url(signature)}, k=${b64url(publicKey)}`;
+}
+
+async function bridgePushSend(request, env) {
+  if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_KEY) return bridgeJson({ error: 'Push keys are not set up in Apex.' }, 503);
+  let body;
+  try { body = await request.json(); } catch { return bridgeJson({ error: 'Send a JSON body.' }, 400); }
+  const sub = body && body.subscription;
+  let endpointUrl;
+  try { endpointUrl = new URL(String((sub && sub.endpoint) || '')); } catch { endpointUrl = null; }
+  if (!endpointUrl || endpointUrl.protocol !== 'https:') return bridgeJson({ error: 'subscription.endpoint must be an https URL.' }, 400);
+  if (!BRIDGE_PUSH_HOSTS.some((re) => re.test(endpointUrl.hostname))) return bridgeJson({ error: 'That push service is not on the allowed list.' }, 400);
+  if (!sub.keys || !sub.keys.p256dh || !sub.keys.auth) return bridgeJson({ error: 'subscription.keys.p256dh and subscription.keys.auth are required.' }, 400);
+  const text = typeof body.payload === 'string' ? body.payload : JSON.stringify(body.payload ?? {});
+  const bytes = enc.encode(text);
+  if (bytes.length > 3800) return bridgeJson({ error: 'The payload is too big (3,800 bytes at most).' }, 413);
+  const ttl = Math.max(0, Math.min(2419200, Math.floor(Number(body.ttl)) || 86400));
+  const urgency = ['very-low', 'low', 'normal', 'high'].includes(body.urgency) ? body.urgency : 'normal';
+  let sealed;
+  try { sealed = await encryptPushPayload(bytes, sub.keys.p256dh, sub.keys.auth); }
+  catch { return bridgeJson({ error: 'Those subscription keys could not be used.' }, 400); }
+  const resp = await fetch(endpointUrl.href, {
+    method: 'POST',
+    headers: {
+      authorization: await vapidAuthorization(env, endpointUrl.href),
+      'content-encoding': 'aes128gcm',
+      'content-type': 'application/octet-stream',
+      ttl: String(ttl),
+      urgency,
+    },
+    body: sealed,
+  });
+  return bridgeJson({ delivered: resp.status >= 200 && resp.status < 300, status: resp.status, gone: resp.status === 404 || resp.status === 410 });
+}
+
+async function handleBridge(request, env, parts, method, url) {
+  if (!env.BRIDGE_TOKEN) return err('Not found', 404);
+  const header = request.headers.get('authorization') || '';
+  const token = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
+  if (!token || !(await sameSecret(token, env.BRIDGE_TOKEN))) return bridgeJson({ error: 'Bridge token missing or wrong.' }, 401);
+  const [area, action, arg] = parts;
+
+  if (area === 'health' && method === 'GET') {
+    return bridgeJson({ ok: true, usda: !!env.USDA_API_KEY, push: !!(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY) });
+  }
+
+  if (area === 'usda') {
+    if (method !== 'GET') return bridgeJson({ error: 'Use GET.' }, 405);
+    if (!env.USDA_API_KEY) return bridgeJson({ error: 'The USDA key is not set up in Apex.' }, 503);
+    if (action === 'search') {
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 120);
+      if (!q) return bridgeJson({ error: 'Add a search term: ?q=' }, 400);
+      const pageSize = Math.min(50, Math.max(1, Math.floor(Number(url.searchParams.get('pageSize'))) || 20));
+      const types = (url.searchParams.get('dataType') || 'Foundation,SR Legacy,Branded')
+        .split(',').map((s) => s.trim()).filter((s) => USDA_DATA_TYPES.includes(s));
+      const r = await usdaGet(env, 'foods/search', { query: q, pageSize: String(pageSize), dataType: (types.length ? types : ['Foundation', 'SR Legacy', 'Branded']).join(',') });
+      if (r.error) return bridgeJson({ error: r.error }, r.status);
+      return bridgeJson({ totalHits: r.data.totalHits ?? 0, foods: (r.data.foods || []).map(slimFood) });
+    }
+    if (action === 'food' && /^\d{1,10}$/.test(arg || '')) {
+      const r = await usdaGet(env, `food/${arg}`, {});
+      if (r.error) return bridgeJson({ error: r.error }, r.status);
+      return bridgeJson({ food: slimFood(r.data) });
+    }
+    if (action === 'barcode' && /^\d{8,14}$/.test(arg || '')) {
+      // USDA stores GTINs inconsistently; the 14-digit zero-padded form matches.
+      const gtin = arg.padStart(14, '0');
+      const r = await usdaGet(env, 'foods/search', { query: gtin, dataType: 'Branded', pageSize: '5' });
+      if (r.error) return bridgeJson({ error: r.error }, r.status);
+      const hit = (r.data.foods || []).find((f) => String(f.gtinUpc || '').padStart(14, '0') === gtin);
+      return hit ? bridgeJson({ food: slimFood(hit) }) : bridgeJson({ food: null }, 404);
+    }
+    return bridgeJson({ error: 'Unknown USDA route.' }, 404);
+  }
+
+  if (area === 'push') {
+    if (action === 'public-key' && method === 'GET') {
+      if (!env.VAPID_PUBLIC_KEY) return bridgeJson({ error: 'Push keys are not set up in Apex.' }, 503);
+      return bridgeJson({ publicKey: b64url(b64urlToBytes(env.VAPID_PUBLIC_KEY.trim())) });
+    }
+    if (action === 'send' && method === 'POST') return bridgePushSend(request, env);
+    return bridgeJson({ error: 'Unknown push route.' }, 404);
+  }
+
+  return bridgeJson({ error: 'Unknown bridge route.' }, 404);
+}
+
 export async function onRequest(context) {
   const { request, env } = context;
   const url = new URL(request.url);
@@ -1657,6 +1860,9 @@ export async function onRequest(context) {
   }
 
   try {
+    /* ---- key bridge for Kai's fitness app (see handleBridge) ---- */
+    if (segs[0] === 'bridge') return await handleBridge(request, env, segs.slice(1), method, url);
+
     /* ---- auth ---- */
     if (segs[0] === 'auth') {
       const action = segs[1];
