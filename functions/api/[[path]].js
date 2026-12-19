@@ -1638,15 +1638,18 @@ async function seedCoachingContent(env) {
 }
 
 /* ------------------- key bridge for Kai's fitness app -------------------- */
-// Lets the separate fitness app use Apex's existing USDA and push keys without
-// ever holding them. Server-to-server only: the fitness app's Worker sends
+// Lets the separate fitness app use Apex's existing USDA, ExerciseDB and push
+// keys without ever holding them. Server-to-server only: the fitness app's
+// Worker sends
 //   Authorization: Bearer <BRIDGE_TOKEN>
-// and gets food data or a push delivery back. The keys never leave Apex.
-// Off (404) until BRIDGE_TOKEN is set as a Pages secret. Routes:
+// and gets food data, exercise demos or a push delivery back. The keys never
+// leave Apex. Off (404) until BRIDGE_TOKEN is set as a Pages secret. Routes:
 //   GET  /api/bridge/health                  which keys are available (no values)
 //   GET  /api/bridge/usda/search?q=&pageSize=&dataType=
 //   GET  /api/bridge/usda/food/<fdcId>
 //   GET  /api/bridge/usda/barcode/<8-14 digits>
+//   GET  /api/bridge/exercises/search?q=     up to 25 matches: {id, name, imageUrl}
+//   GET  /api/bridge/exercises/<id>          one exercise: demo media, muscles, steps
 //   GET  /api/bridge/push/public-key
 //   POST /api/bridge/push/send   {subscription, payload, ttl?, urgency?}
 
@@ -1686,6 +1689,30 @@ async function usdaGet(env, path, params) {
 }
 
 // One shape for both USDA search hits and full food records.
+// ExerciseDB ids look like exr_41n2hxnFMotsXTj3.
+const BRIDGE_EXERCISE_ID = /^[A-Za-z0-9_-]{1,40}$/;
+const bridgeStrings = (v, max) => (Array.isArray(v) ? v.filter((x) => typeof x === 'string').slice(0, max) : []);
+function slimBridgeExercise(d) {
+  const urls = d.imageUrls && typeof d.imageUrls === 'object' && !Array.isArray(d.imageUrls)
+    ? Object.fromEntries(Object.entries(d.imageUrls).filter(([, v]) => typeof v === 'string').slice(0, 6))
+    : null;
+  return {
+    id: String(d.exerciseId || ''),
+    name: String(d.name || ''),
+    imageUrl: typeof d.imageUrl === 'string' ? d.imageUrl : null,
+    imageUrls: urls,
+    videoUrl: typeof d.videoUrl === 'string' ? d.videoUrl : null,
+    bodyParts: bridgeStrings(d.bodyParts, 6),
+    targetMuscles: bridgeStrings(d.targetMuscles, 6),
+    secondaryMuscles: bridgeStrings(d.secondaryMuscles, 8),
+    equipments: bridgeStrings(d.equipments, 6),
+    exerciseType: typeof d.exerciseType === 'string' ? d.exerciseType : null,
+    overview: typeof d.overview === 'string' ? d.overview.slice(0, 1200) : null,
+    instructions: bridgeStrings(d.instructions, 15),
+    exerciseTips: bridgeStrings(d.exerciseTips, 10),
+  };
+}
+
 function slimFood(f) {
   return {
     fdcId: f.fdcId,
@@ -1796,7 +1823,7 @@ async function handleBridge(request, env, parts, method, url) {
   const [area, action, arg] = parts;
 
   if (area === 'health' && method === 'GET') {
-    return bridgeJson({ ok: true, usda: !!env.USDA_API_KEY, push: !!(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY) });
+    return bridgeJson({ ok: true, usda: !!env.USDA_API_KEY, exercises: !!env.EXERCISEDB_API_KEY, push: !!(env.VAPID_PUBLIC_KEY && env.VAPID_PRIVATE_KEY) });
   }
 
   if (area === 'usda') {
@@ -1826,6 +1853,32 @@ async function handleBridge(request, env, parts, method, url) {
       return hit ? bridgeJson({ food: slimFood(hit) }) : bridgeJson({ food: null }, 404);
     }
     return bridgeJson({ error: 'Unknown USDA route.' }, 404);
+  }
+
+  if (area === 'exercises') {
+    if (method !== 'GET') return bridgeJson({ error: 'Use GET.' }, 405);
+    if (!env.EXERCISEDB_API_KEY) return bridgeJson({ error: 'The ExerciseDB key is not set up in Apex.' }, 503);
+    if (action === 'search' && !arg) {
+      const q = (url.searchParams.get('q') || '').trim().slice(0, 80);
+      if (!q) return bridgeJson({ error: 'Add a search term: ?q=' }, 400);
+      const out = await edbFetch(env, `/api/v1/exercises/search?search=${encodeURIComponent(q)}`);
+      if (!out?.success) return bridgeJson({ error: out?.error || 'ExerciseDB search failed.' }, 502);
+      const exercises = (Array.isArray(out.data) ? out.data : []).slice(0, 25)
+        .filter((e) => e && typeof e === 'object')
+        .map((e) => ({ id: String(e.exerciseId || ''), name: String(e.name || ''), imageUrl: typeof e.imageUrl === 'string' ? e.imageUrl : null }))
+        .filter((e) => BRIDGE_EXERCISE_ID.test(e.id) && e.name);
+      return bridgeJson({ exercises });
+    }
+    if (BRIDGE_EXERCISE_ID.test(action || '') && !arg) {
+      const out = await edbFetch(env, `/api/v1/exercises/${action}`);
+      if (!out?.success) {
+        if (out?.error === 'ExerciseDB 404') return bridgeJson({ exercise: null }, 404);
+        return bridgeJson({ error: out?.error || 'ExerciseDB lookup failed.' }, 502);
+      }
+      const d = out.data && typeof out.data === 'object' && !Array.isArray(out.data) ? out.data : null;
+      return d ? bridgeJson({ exercise: slimBridgeExercise(d) }) : bridgeJson({ exercise: null }, 404);
+    }
+    return bridgeJson({ error: 'Unknown exercise route.' }, 404);
   }
 
   if (area === 'push') {
