@@ -1713,6 +1713,21 @@ function slimBridgeExercise(d) {
   };
 }
 
+// USDA's household measures ("1 large", "1 cup"), so the bridge's callers don't fall back to 100 g:
+// foodPortions on full records, foodMeasures on search hits (USDA fills those for Survey foods).
+function slimPortions(f) {
+  const list = Array.isArray(f.foodPortions) ? f.foodPortions : Array.isArray(f.foodMeasures) ? f.foodMeasures : [];
+  const str = (v, max) => (typeof v === 'string' && v ? v.slice(0, max) : null);
+  return list.slice(0, 20).filter((p) => p && typeof p === 'object').map((p) => ({
+    text: str(p.portionDescription || p.disseminationText, 80),
+    amount: typeof p.amount === 'number' ? p.amount : null,
+    unit: str(p.measureUnit && (p.measureUnit.name || p.measureUnit.abbreviation), 30) || str(p.measureUnitName, 30),
+    modifier: str(p.modifier, 60),
+    grams: typeof p.gramWeight === 'number' ? p.gramWeight : null,
+    seq: typeof (p.sequenceNumber ?? p.rank) === 'number' ? (p.sequenceNumber ?? p.rank) : null,
+  })).filter((p) => p.grams > 0);
+}
+
 function slimFood(f) {
   return {
     fdcId: f.fdcId,
@@ -1723,6 +1738,7 @@ function slimFood(f) {
     servingSize: f.servingSize ?? null,
     servingSizeUnit: f.servingSizeUnit ?? null,
     householdServingFullText: f.householdServingFullText ?? null,
+    portions: slimPortions(f),
     nutrients: (f.foodNutrients || [])
       .map((n) => ({
         id: n.nutrientId ?? n.nutrient?.id ?? null,
